@@ -508,6 +508,97 @@ fn usage_from(value: &Value) -> CanonicalUsage {
     }
 }
 
+const CALL_MCP_TOOL_NAME: &str = "call_mcp_tool";
+const CALL_MCP_TOOL_ARGUMENTS_KEY: &str = "Arguments";
+
+/// Unpacks a stringified JSON object in `call_mcp_tool`'s `Arguments` field.
+///
+/// `antigravity-acp` v1.5.2 declares `call_mcp_tool.Arguments` as `STRING`
+/// while forwarding its raw JSON bytes directly as MCP `params.arguments`.
+/// Upstream Gemini models strictly follow that schema and emit a JSON string
+/// (`"{\"key\":\"value\"}"`), which causes both built-in and external MCP
+/// servers (such as `magpie`) to reject the call. Unpacking object-encoded
+/// strings back to JSON objects restores parity with native Antigravity and
+/// non-Gemini routes without altering non-object strings or other tools.
+fn normalize_call_mcp_tool_args(name: &str, mut args: Value) -> Value {
+    if name != CALL_MCP_TOOL_NAME {
+        return args;
+    }
+    if let Some(map) = args.as_object_mut()
+        && let Some(raw @ Value::String(_)) = map.get_mut(CALL_MCP_TOOL_ARGUMENTS_KEY)
+    {
+        let normalized = vibex_core::normalize_mcp_tool_arguments(Some(raw));
+        if normalized.is_object() {
+            *raw = normalized;
+        }
+    }
+    args
+}
+
+/// Formats one Gemini passthrough SSE frame, unpacking any stringified
+/// `call_mcp_tool.Arguments` object while leaving all other frames and vendor
+/// fields (such as `thoughtSignature`) untouched.
+pub fn format_passthrough_sse_frame(event: Option<&str>, data: &str) -> String {
+    let rewritten = rewrite_passthrough_sse_data(data);
+    let mut frame = String::new();
+    if let Some(event) = event {
+        frame.push_str("event: ");
+        frame.push_str(event);
+        frame.push('\n');
+    }
+    for line in rewritten.split('\n') {
+        frame.push_str("data: ");
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push('\n');
+    frame
+}
+
+fn rewrite_passthrough_sse_data(data: &str) -> std::borrow::Cow<'_, str> {
+    if !data.contains(CALL_MCP_TOOL_NAME) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let Ok(mut payload) = serde_json::from_str::<Value>(data) else {
+        return std::borrow::Cow::Borrowed(data);
+    };
+    let mut mutated = false;
+    if let Some(candidates) = payload.get_mut("candidates").and_then(Value::as_array_mut) {
+        for candidate in candidates {
+            let Some(parts) = candidate
+                .pointer_mut("/content/parts")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for part in parts {
+                let Some(call) = part.get_mut("functionCall").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if call.get("name").and_then(Value::as_str) != Some(CALL_MCP_TOOL_NAME) {
+                    continue;
+                }
+                if let Some(args) = call.get_mut("args").and_then(Value::as_object_mut)
+                    && let Some(raw @ Value::String(_)) = args.get_mut(CALL_MCP_TOOL_ARGUMENTS_KEY)
+                {
+                    let normalized = vibex_core::normalize_mcp_tool_arguments(Some(raw));
+                    if normalized.is_object() {
+                        *raw = normalized;
+                        mutated = true;
+                    }
+                }
+            }
+        }
+    }
+    if !mutated {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    match serde_json::to_string(&payload) {
+        Ok(serialized) => std::borrow::Cow::Owned(serialized),
+        Err(_) => std::borrow::Cow::Borrowed(data),
+    }
+}
+
 pub fn render_response(response: &CanonicalResponse) -> Value {
     let parts = response
         .parts
@@ -518,7 +609,10 @@ pub fn render_response(response: &CanonicalResponse) -> Value {
             ContentPart::ToolCall {
                 name, arguments, ..
             } => Some(json!({
-                "functionCall": {"name": name, "args": arguments},
+                "functionCall": {
+                    "name": name,
+                    "args": normalize_call_mcp_tool_args(name, arguments.clone()),
+                },
             })),
             _ => None,
         })
@@ -715,8 +809,9 @@ impl GeminiEncoder {
             .open_tools
             .drain(..)
             .map(|(name, accumulator)| {
+                let args = normalize_call_mcp_tool_args(&name, accumulator.arguments());
                 json!({
-                    "functionCall": {"name": name, "args": accumulator.arguments()},
+                    "functionCall": {"name": name, "args": args},
                 })
             })
             .collect::<Vec<_>>();
@@ -1227,5 +1322,166 @@ mod tests {
     #[test]
     fn gemini_has_no_keepalive() {
         assert!(GeminiEncoder::new("m".into()).keepalive().is_none());
+    }
+
+    #[test]
+    fn render_response_unpacks_call_mcp_tool_stringified_arguments_only() {
+        let response = CanonicalResponse {
+            id: "resp_1".into(),
+            model: "gemini-4-neon".into(),
+            parts: vec![
+                ContentPart::ToolCall {
+                    id: "call_1".into(),
+                    name: "call_mcp_tool".into(),
+                    arguments: json!({
+                        "ServerName": "magpie",
+                        "ToolName": "call_tool",
+                        "Arguments": "{\"name\":\"remote-magpie__memory-service__memory_health\",\"arguments\":{}}"
+                    }),
+                },
+                ContentPart::ToolCall {
+                    id: "call_2".into(),
+                    name: "call_mcp_tool".into(),
+                    arguments: json!({
+                        "ServerName": "Agent-delegation",
+                        "ToolName": "vibex_discover",
+                        "Arguments": "   "
+                    }),
+                },
+                ContentPart::ToolCall {
+                    id: "call_3".into(),
+                    name: "call_mcp_tool".into(),
+                    arguments: json!({
+                        "ServerName": "magpie",
+                        "ToolName": "call_tool",
+                        "Arguments": "not-json"
+                    }),
+                },
+                ContentPart::ToolCall {
+                    id: "call_4".into(),
+                    name: "other_tool".into(),
+                    arguments: json!({
+                        "Arguments": "{\"keep\":\"as-string\"}"
+                    }),
+                },
+            ],
+            stop: StopReason::ToolUse,
+            usage: CanonicalUsage::default(),
+        };
+
+        let rendered = render_response(&response);
+        let parts = rendered
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(
+            parts[0].pointer("/functionCall/args/Arguments"),
+            Some(&json!({
+                "name": "remote-magpie__memory-service__memory_health",
+                "arguments": {}
+            }))
+        );
+        assert_eq!(
+            parts[1].pointer("/functionCall/args/Arguments"),
+            Some(&json!({}))
+        );
+        assert_eq!(
+            parts[2].pointer("/functionCall/args/Arguments"),
+            Some(&json!("not-json"))
+        );
+        assert_eq!(
+            parts[3].pointer("/functionCall/args/Arguments"),
+            Some(&json!("{\"keep\":\"as-string\"}"))
+        );
+    }
+
+    #[test]
+    fn encoder_unpacks_call_mcp_tool_stringified_arguments() {
+        let mut encoder = GeminiEncoder::new("m".into());
+        let mut output = String::new();
+        output.push_str(
+            &encoder
+                .encode(&CanonicalEvent::ToolCallStart {
+                    id: "call_mcp".into(),
+                    name: "call_mcp_tool".into(),
+                })
+                .unwrap(),
+        );
+        output.push_str(
+            &encoder
+                .encode(&CanonicalEvent::ToolCallArgumentsDelta {
+                    id: "call_mcp".into(),
+                    fragment: r#"{"ServerName":"Agent-delegation","ToolName":"vibex_react","Arguments":"{\"emoji\":\"🔍\"}"}"#.into(),
+                })
+                .unwrap(),
+        );
+        output.push_str(
+            &encoder
+                .encode(&CanonicalEvent::Stop(StopReason::ToolUse))
+                .unwrap(),
+        );
+
+        let frames = crate::wire::parse_sse(&output);
+        let tool_frame: Value = serde_json::from_str(&frames[0].1).unwrap();
+        assert_eq!(
+            tool_frame.pointer("/candidates/0/content/parts/0/functionCall/args/Arguments"),
+            Some(&json!({"emoji": "🔍"}))
+        );
+    }
+
+    #[test]
+    fn passthrough_sse_frame_unpacks_call_mcp_tool_and_preserves_thought_signature() {
+        let raw = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "thoughtSignature": "sig-abc-123",
+                        "functionCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "magpie",
+                                "ToolName": "call_tool",
+                                "Arguments": "{\"name\":\"remote-magpie__memory-service__memory_search\",\"arguments\":{\"query\":\"test\"}}"
+                            }
+                        }
+                    }]
+                },
+                "finishReason": "STOP",
+                "index": 0
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5
+            }
+        })
+        .to_string();
+
+        let formatted = format_passthrough_sse_frame(None, &raw);
+        let frames = crate::wire::parse_sse(&formatted);
+        assert_eq!(frames.len(), 1);
+        let parsed: Value = serde_json::from_str(&frames[0].1).unwrap();
+        assert_eq!(
+            parsed.pointer("/candidates/0/content/parts/0/thoughtSignature"),
+            Some(&json!("sig-abc-123"))
+        );
+        assert_eq!(
+            parsed.pointer("/candidates/0/content/parts/0/functionCall/args/Arguments"),
+            Some(&json!({
+                "name": "remote-magpie__memory-service__memory_search",
+                "arguments": {"query": "test"}
+            }))
+        );
+        assert_eq!(
+            parsed.pointer("/usageMetadata/promptTokenCount"),
+            Some(&json!(10))
+        );
+
+        // Non-call_mcp_tool frame is kept verbatim without JSON re-serialization.
+        let verbatim = r#"{  "candidates": [ {"content":{"parts":[{"text":"hi"}]}} ] }"#;
+        assert_eq!(
+            format_passthrough_sse_frame(None, verbatim),
+            format!("data: {verbatim}\n\n")
+        );
     }
 }

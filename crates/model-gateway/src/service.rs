@@ -4369,8 +4369,25 @@ pub(crate) async fn forward(
             service.note_first_token(&prepared.request_id, vibex_core::unix_timestamp_ms());
         }
         if passthrough {
-            sniffer.observe(&buffer.push(&chunk));
-            if sender.send(Ok(chunk)).await.is_err() {
+            let frames = buffer.push(&chunk);
+            sniffer.observe(&frames);
+            if prepared.inbound == WireProtocol::GeminiGenerateContent {
+                let mut forwarded = String::new();
+                for (event, data) in frames {
+                    forwarded.push_str(&crate::wire::format_gemini_passthrough_sse_frame(
+                        event.as_deref(),
+                        &data,
+                    ));
+                }
+                if !forwarded.is_empty()
+                    && sender
+                        .send(Ok(bytes::Bytes::from(forwarded)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            } else if sender.send(Ok(chunk)).await.is_err() {
                 return;
             }
             continue;
@@ -4468,6 +4485,22 @@ pub(crate) async fn forward(
     }
 
     let usage = if passthrough {
+        let trailing_frames = buffer.finish();
+        if !trailing_frames.is_empty() {
+            sniffer.observe(&trailing_frames);
+            if prepared.inbound == WireProtocol::GeminiGenerateContent {
+                let mut forwarded = String::new();
+                for (event, data) in trailing_frames {
+                    forwarded.push_str(&crate::wire::format_gemini_passthrough_sse_frame(
+                        event.as_deref(),
+                        &data,
+                    ));
+                }
+                if !forwarded.is_empty() {
+                    let _ = sender.send(Ok(bytes::Bytes::from(forwarded))).await;
+                }
+            }
+        }
         // A passthrough stream that never named a terminal event was cut. The
         // client already has the prefix, so the only honest answer is an
         // in-stream error after it.

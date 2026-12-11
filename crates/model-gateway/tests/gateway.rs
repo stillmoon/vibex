@@ -4462,3 +4462,125 @@ async fn provider_headers_reach_the_upstream() {
     service.shutdown().await;
     cleanup(path);
 }
+
+#[tokio::test]
+async fn gemini_streaming_passthrough_unpacks_call_mcp_tool_stringified_arguments() {
+    let path = database_path();
+    let frame1 = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "thoughtSignature": "sig-keep-me",
+                    "functionCall": {
+                        "name": "call_mcp_tool",
+                        "args": {
+                            "ServerName": "magpie",
+                            "ToolName": "call_tool",
+                            "Arguments": "{\"name\":\"remote-magpie__memory-service__memory_health\",\"arguments\":{}}"
+                        }
+                    }
+                }]
+            },
+            "index": 0
+        }]
+    })
+    .to_string();
+    let frame2 = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": []},
+            "finishReason": "STOP",
+            "index": 0
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 12,
+            "candidatesTokenCount": 7,
+            "totalTokenCount": 19
+        }
+    })
+    .to_string();
+    let full_sse = format!("data: {frame1}\n\ndata: {frame2}\n\n");
+    let split_at = full_sse.len() / 2;
+    let chunk1 = full_sse[..split_at].to_string();
+    let chunk2 = full_sse[split_at..].to_string();
+
+    let router = Router::new().route(
+        "/{*path}",
+        post(move |_body: axum::body::Bytes| {
+            let chunk1 = chunk1.clone();
+            let chunk2 = chunk2.clone();
+            async move {
+                let stream = futures_util::stream::iter(vec![
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from(chunk1)),
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from(chunk2)),
+                ]);
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let config = ProviderConfigService::new(&path);
+    let upstream = seed_upstream(
+        &config,
+        &upstream_url,
+        WireProtocol::GeminiGenerateContent,
+        &["gemini-4-neon"],
+        "sk-test",
+    );
+    let group = point_gateway_at(&path, upstream, GatewayPolicy::default());
+    let (service, gateway_url, gateway_task) = gateway(&path).await;
+
+    let model = group_model(&group, "gemini-4-neon");
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{gateway_url}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+        ))
+        .header(header::HOST, "127.0.0.1")
+        .header("x-goog-api-key", "vibex-local-gateway")
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "check memory"}]}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let frames: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert_eq!(frames.len(), 2, "{body}");
+
+    let first: Value = serde_json::from_str(frames[0]).unwrap();
+    assert_eq!(
+        first.pointer("/candidates/0/content/parts/0/thoughtSignature"),
+        Some(&json!("sig-keep-me"))
+    );
+    assert_eq!(
+        first.pointer("/candidates/0/content/parts/0/functionCall/args/Arguments"),
+        Some(&json!({
+            "name": "remote-magpie__memory-service__memory_health",
+            "arguments": {}
+        }))
+    );
+
+    let connection = open_database(&path).unwrap();
+    let rows = ModelGatewayRequestLogRepository::recent(&connection, 5).unwrap();
+    let row = rows.first().expect("request log recorded");
+    assert_eq!(row.input_tokens, 12);
+    assert_eq!(row.output_tokens, 7);
+
+    gateway_task.abort();
+    upstream_task.abort();
+    service.shutdown().await;
+    cleanup(path);
+}

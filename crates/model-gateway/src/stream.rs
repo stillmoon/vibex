@@ -155,9 +155,11 @@ impl SseBuffer {
     /// Appends a chunk and returns the complete frames it completed.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.pending.push_str(&String::from_utf8_lossy(chunk));
-        let boundary = match self.pending.rfind("\n\n") {
-            Some(boundary) => boundary + 2,
-            None => return Vec::new(),
+        let boundary = match (self.pending.rfind("\n\n"), self.pending.rfind("\r\n\r\n")) {
+            (Some(lf), Some(crlf)) => (lf + 2).max(crlf + 4),
+            (Some(lf), None) => lf + 2,
+            (None, Some(crlf)) => crlf + 4,
+            (None, None) => return Vec::new(),
         };
         let complete = self.pending[..boundary].to_string();
         self.pending.drain(..boundary);
@@ -525,5 +527,15 @@ mod tests {
             r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#.into(),
         )]);
         assert!(!sniffer.saw_terminal());
+    }
+
+    #[test]
+    fn sse_buffer_flushes_crlf_delimited_frames_immediately() {
+        let mut buffer = SseBuffer::default();
+        let frames = buffer.push(b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}");
+        assert_eq!(frames, vec![(None, "{\"a\":1}".to_string())]);
+        let rest = buffer.push(b"\r\n\r\n");
+        assert_eq!(rest, vec![(None, "{\"b\":2}".to_string())]);
+        assert!(buffer.finish().is_empty());
     }
 }

@@ -10,6 +10,8 @@ mod chat;
 mod gemini;
 mod responses;
 
+pub(crate) use gemini::format_passthrough_sse_frame as format_gemini_passthrough_sse_frame;
+
 use serde_json::{Map, Value};
 
 use crate::error::{GatewayError, GatewayResult};
